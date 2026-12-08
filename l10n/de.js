@@ -7,7 +7,7 @@ OC.L10N.register(
     "Unable to load the DICOM attributes" : "DICOM-Attribute konnten nicht geladen werden",
     "DICOM Attributes" : "DICOM-Attribute",
     "Search for attributes…" : "Suche nach Attributen …",
-    "Attribute" : "Attribute",
+    "Attribute" : "Attribut",
     "Value" : "Wert",
     "No DICOM attribute found" : "Kein DICOM-Attribut gefunden",
     "View" : "Ansehen",
