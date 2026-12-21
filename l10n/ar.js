@@ -12,6 +12,7 @@ OC.L10N.register(
     "No DICOM attribute found" : "لم يُمكن إيجاد أي خصائص لـ DICOM",
     "View" : "عرض",
     "DICOM" : "DICOM",
+    "DICOM Viewer requires WebGL, which is either disabled or blocked. Either allow WebGL for this site, or try using a different browser." : "يتطلب عارض DICOM تقنية WebGL، وهي إما معطّلة أو محظورة. اسمح باستخدام WebGL لهذا الموقع، أو جرّب متصفحًا آخر.",
     "Open with DICOM Viewer" : "فتح بواسطة عارض الـ DICOM"
 },
 "nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5;");
