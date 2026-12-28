@@ -18,6 +18,7 @@ use OCP\AppFramework\Http\StreamResponse;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\AppFramework\PublicShareController;
 use OC\Files\Storage\Wrapper\Wrapper;
+use OCP\Files\Folder;
 use OCP\Files\IMimeTypeDetector;
 use OCP\Files\IRootFolder;
 use OCP\Files\Node;
@@ -164,33 +165,48 @@ class DisplayController extends Controller {
         return $d;
     }
 
-    private function getAllDICOMFilesInFolder($parentPathToRemove, $folderNode, $isOpenNoExtension) {
-        $filepaths = array();
-        $filenodes = array();
-        $nodes = $folderNode->getDirectoryListing();
-        foreach($nodes as $node) {
-            if ($node->getType() == 'dir') {
-                list($dicomFilePaths, $dicomFileNodes) = $this->getAllDICOMFilesInFolder($parentPathToRemove, $node, $isOpenNoExtension);
-                $filepaths = array_merge($filepaths, $dicomFilePaths);
-                $filenodes = array_merge($filenodes, $dicomFileNodes);
-            } else if ($node->getType() == 'file' && ($isOpenNoExtension || $node->getMimetype() == 'application/dicom')) {
-                array_push($filepaths, implode('', explode($parentPathToRemove, $node->getPath(), 2)));
-                array_push($filenodes, $node);
+    private function getAllDICOMFilesInFolder(Folder $folder, bool $includeExtensionless): array {
+        $files = [];
+        foreach ($folder->getDirectoryListing() as $node) {
+            if (!$node->isReadable()) {
+                continue;
+            }
+
+            if ($node instanceof Folder) {
+                foreach ($this->getAllDICOMFilesInFolder($node, $includeExtensionless) as $file) {
+                    $files[] = $file;
+                }
+            } else if ($node->getType() === 'file' && ($includeExtensionless || $node->getMimetype() === 'application/dicom')) {
+                $files[] = $node;
             }
         }
-        return array($filepaths, $filenodes);
+        return $files;
+    }
+
+    private function getLocalDicomPath(Node $file): ?string {
+        $storage = $file->getStorage();
+        if ($this->isEncryptionEnabled() || !$storage->isLocal()) {
+            return null;
+        }
+
+        // A mounted file's visible path need not match its path on disk.
+        $path = $storage->getLocalFile($file->getInternalPath());
+        return $path !== false && is_file($path) ? $path : null;
     }
 
     // A DICOMDIR indexes the content of a medical media instead of holding an image, which
     // its meta header advertises through the Media Storage Directory Storage SOP class.
-    private function isDICOMDIR($fileNode, $fileFullPath) {
+    private function isDICOMDIR(Node $fileNode): bool {
         $dicomdirSOPClassUID = '1.2.840.10008.1.3.10';
         $tempFilePath = null;
 
         try {
-            if ($this->isEncryptionEnabled() || !file_exists($fileFullPath)) {
-                // Nanodicom reads from the filesystem, so decrypted or remote content needs a temp file
-                $tempFilePath = tempnam(sys_get_temp_dir(), 'dicom_'.uniqid());
+            $fileFullPath = $this->getLocalDicomPath($fileNode);
+            if ($fileFullPath === null) {
+                $tempFilePath = tempnam(sys_get_temp_dir(), 'dicom_');
+                if ($tempFilePath === false) {
+                    return false;
+                }
                 file_put_contents($tempFilePath, $fileNode->getContent());
                 $fileFullPath = $tempFilePath;
             }
@@ -206,7 +222,7 @@ class DisplayController extends Controller {
             $this->logger->error('Failed to parse DICOM file: '.$fileNode->getPath());
             return false;
         } finally {
-            if ($tempFilePath !== null) {
+            if (is_string($tempFilePath)) {
                 unlink($tempFilePath);
             }
         }
@@ -247,62 +263,43 @@ class DisplayController extends Controller {
         return implode('/', $segments);
     }
 
-    private function generateDICOMJson($dicomFilePaths, $dicomFileNodes, $selectedFileFullPath, $parentFullPath, $currentUserPathToFile, $downloadUrlPrefix, $isPublic, $singlePublicFileDownload) {
+    private function generateDICOMJson(array $files, ?string $selectedPath, string $downloadUrlPrefix, ?Folder $urlRoot): array {
         $dicomJson = array('studies' => array());
 
-        foreach($dicomFilePaths as $index => $dicomFilePath) {
-            $fileUrlPath = '';
-            if ($singlePublicFileDownload) {
-                // A share of one file is mounted at the public DAV root.
-                // The internal Nextcloud path is not a valid public address.
-                $fileUrlPath = $this->encodeUrlPathSegments(rtrim($downloadUrlPrefix, '/').'/');
-            } else if ($isPublic) {
-                $urlParamPath = $this->encodeUrlPathSegments(substr($dicomFilePath, 0, strrpos($dicomFilePath, '/')));
-                $urlParamFiles = $this->encodeUrlPathSegments(substr($dicomFilePath, strrpos($dicomFilePath, '/') + 1));
-                $fileUrlPath = $downloadUrlPrefix.'?path='.$urlParamPath.'&files='.$urlParamFiles;
-            } else if ($currentUserPathToFile != null) {
-                $fileUrlPath = $this->encodeUrlPathSegments($downloadUrlPrefix.strstr($dicomFilePath, $currentUserPathToFile));
-            } else {
-                $fileUrlPath = $this->encodeUrlPathSegments($downloadUrlPrefix.$dicomFilePath);
+        foreach ($files as $file) {
+            // For a public share of one file, the file is served at the DAV root.
+            $relativePath = $urlRoot === null ? '/' : $urlRoot->getRelativePath($file->getPath());
+            if ($relativePath === null) {
+                continue;
             }
+            $fileUrl = $this->urlGenerator->getAbsoluteURL(
+                $this->encodeUrlPathSegments($downloadUrlPrefix.$relativePath)
+            );
 
-            $fileUrl = $this->urlGenerator->getAbsoluteURL($fileUrlPath);
-
-            $fileFullPath = $parentFullPath.$dicomFilePath;
-
-            $dicom = null;
-            if ($this->isEncryptionEnabled() || !file_exists($fileFullPath)) {
-                // If encryption is enabled or file does not exist in local storage,
-                //  need to get file content using File API
-                $dicomDecryptedContent = $dicomFileNodes[$index]->getContent();
-
-                try {
-                    // Use a temp file for Nanodicom to read the DICOM file content
-                    $stream = fopen('php://temp/maxmemory:1073741824', 'r+'); // 1 GB limit
-                    fwrite($stream, $dicomDecryptedContent);
-                    rewind($stream);
-                    $tempFilePath = tempnam(sys_get_temp_dir(), 'dicom_'.uniqid());
-                    file_put_contents($tempFilePath, stream_get_contents($stream));
-
-                    $dicom = Nanodicom::factory($tempFilePath);
-                    if (!$dicom || !$dicom->is_dicom()) {
-                        // Do not parse if it is not a DICOM file
+            $tempFilePath = null;
+            try {
+                $fileFullPath = $this->getLocalDicomPath($file);
+                if ($fileFullPath === null) {
+                    $tempFilePath = tempnam(sys_get_temp_dir(), 'dicom_');
+                    if ($tempFilePath === false) {
                         continue;
                     }
-                    $dicom->parse()->profiler_diff('parse');
-                } catch (Exception $e) {
-                    $this->logger->error('Failed to parse DICOM file: '.$dicomFileNodes[$index]->getPath());
-                } finally {
-                    unlink($tempFilePath);
-                    fclose($stream);
+                    file_put_contents($tempFilePath, $file->getContent());
+                    $fileFullPath = $tempFilePath;
                 }
-            } else {
+
                 $dicom = Nanodicom::factory($fileFullPath);
                 if (!$dicom || !$dicom->is_dicom()) {
-                    // Do not parse if it is not a DICOM file
                     continue;
                 }
                 $dicom->parse()->profiler_diff('parse');
+            } catch (Exception $e) {
+                $this->logger->error('Failed to parse DICOM file: '.$file->getPath());
+                continue;
+            } finally {
+                if (is_string($tempFilePath)) {
+                    unlink($tempFilePath);
+                }
             }
 
             $StudyInstanceUID = $this->cleanDICOMTagValue($dicom->value(0x0020, 0x000D));
@@ -391,7 +388,7 @@ class DisplayController extends Controller {
             // INSTANCE
             $instance = array(
                 'metadata' => array(
-                    'selected' => $fileFullPath == $selectedFileFullPath,
+                    'selected' => $file->getPath() === $selectedPath,
                     'Columns' => $Columns,
                     'Rows' => $Rows,
                     'InstanceNumber' => $InstanceNumber,
@@ -634,45 +631,52 @@ class DisplayController extends Controller {
 	 *
 	 * @return JSONResponse
 	 */
-	public function getDICOMJson(): JSONResponse {
-	    $fileQueryParams = explode('|', $this->getQueryParam('file'));
-	    $userId = $fileQueryParams[0];
-	    $fileid = $fileQueryParams[1];
-	    $isOpenNoExtension = count($fileQueryParams) > 2 && $fileQueryParams[2] == 1;
-
-        // Find the file path located in the filesystem
-	    $userFolder = $this->rootFolder->getUserFolder($userId);
-        $file = $userFolder->getById((int)$fileid)[0];
-	    $selectedFileFullPath = $file->getType() == 'dir' ? null : $this->dataFolder.$file->getPath();
-
-        // A DICOMDIR holds no image of its own, so opening one scans its folder for the
-        // files it indexes, which carry no extension on most medical media
-        if ($file->getType() != 'dir' && $this->isDICOMDIR($file, $selectedFileFullPath)) {
-            $selectedFileFullPath = null;
-            $isOpenNoExtension = true;
+    public function getDICOMJson(): JSONResponse {
+        $fileQueryParams = explode('|', $this->getQueryParam('file') ?? '');
+        $fileId = filter_var($fileQueryParams[1] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($fileId === false) {
+            return new JSONResponse([], Http::STATUS_BAD_REQUEST);
         }
 
-	    // Find the file path by current user (e.g. file path in the shared folder)
-        $currentUser = $this->userSession->getUser();
-        $currentUserId = $currentUser->getUID();
-        $currentUserFolder = $this->rootFolder->getUserFolder($currentUserId);
-        $currentUserNode = $currentUserFolder->getById((int)$fileid)[0];
-        $currentUserPathToFile = implode('', explode($currentUserFolder->getPath(), $currentUserNode->getParent()->getPath(), 2));
+        $currentUserId = $this->userSession->getUser()->getUID();
+        $userFolder = $this->rootFolder->getUserFolder($currentUserId);
+        $requestedPath = $this->getQueryParam('path');
+        $file = null;
 
-	    // Get all DICOM files in the folder and sub folders
-	    $parentPathToRemove = '/'.$userId.'/files';
-	    $dicomFolder = $file->getType() == 'dir' ? $file : $file->getParent();
-	    list($dicomFilePaths, $dicomFileNodes) = $this->getAllDICOMFilesInFolder($parentPathToRemove, $dicomFolder, $isOpenNoExtension);
+        // Keep accepting owner|fileId|flag links. Resolve the ID within the
+        // viewer's mounts, using the clicked path when the ID has several mounts.
+        foreach ($userFolder->getById($fileId) as $node) {
+            if ($node->isReadable() && ($requestedPath === null || $userFolder->getRelativePath($node->getPath()) === $requestedPath)) {
+                $file = $node;
+                break;
+            }
+        }
+        if ($file === null) {
+            return new JSONResponse([], Http::STATUS_NOT_FOUND);
+        }
 
-        $dicomParentFullPath = $this->dataFolder.'/'.$userId.'/files';
+        $includeExtensionless = ($fileQueryParams[2] ?? '') === '1';
+        $selectedPath = $file instanceof Folder ? null : $file->getPath();
+        // A DICOMDIR indexes extensionless images in its containing folder.
+        if ($selectedPath !== null && $this->isDICOMDIR($file)) {
+            $selectedPath = null;
+            $includeExtensionless = true;
+        }
+
+        if (!($file instanceof Folder) && $file->getInternalPath() === '') {
+            // A share of one file is mounted directly. Its visible parent can
+            // contain unrelated files belonging to the recipient.
+            $files = [$file];
+        } else {
+            $folder = $file instanceof Folder ? $file : $file->getParent();
+            $files = $this->getAllDICOMFilesInFolder($folder, $includeExtensionless);
+        }
+
         $downloadUrlPrefix = 'remote.php/dav/files/'.$currentUserId;
-	    $dicomJson = $this->generateDICOMJson($dicomFilePaths, $dicomFileNodes, $selectedFileFullPath, $dicomParentFullPath, $currentUserPathToFile, $downloadUrlPrefix, false, false);
-        // Guests and other recipients open this endpoint, not the public-link one
-        $dicomJson['hideCapture'] = $this->isDownloadHidden($currentUserNode);
-        $dicomJson = $this->convertToUTF8($dicomJson);
-        $response = new JSONResponse($dicomJson);
-		return $response;
-	}
+        $dicomJson = $this->generateDICOMJson($files, $selectedPath, $downloadUrlPrefix, $userFolder);
+        $dicomJson['hideCapture'] = $this->isDownloadHidden($file);
+        return new JSONResponse($this->convertToUTF8($dicomJson));
+    }
 
     /**
      * A recipient, including a guest, sees the file through a share mount.
@@ -743,15 +747,11 @@ class DisplayController extends Controller {
                 return new JSONResponse(array(), Http::STATUS_FORBIDDEN);
             }
 
-            $selectedFileFullPath = '';
-            $dicomParentFullPath = '';
-            $dicomFilePaths = array();
-            $dicomFileNodes = array();
-            $singlePublicFileDownload = false;
-
+            $selectedPath = null;
             $shareNode = $share->getNode();
-            if ($shareNode->getType() == 'dir') {
-                // The viewer is opened either on the share root, on a subfolder or on a single file
+            $urlRoot = null;
+            if ($shareNode instanceof Folder) {
+                $urlRoot = $shareNode;
                 $selectedNode = $shareNode;
                 if (!empty($filepath)) {
                     try {
@@ -761,29 +761,16 @@ class DisplayController extends Controller {
                     }
                 }
 
-                // Only a folder can be listed, so a selected file is scanned through its parent
-                $isSelectedNodeFolder = $selectedNode->getType() == 'dir';
-                $folderToScan = $isSelectedNodeFolder ? $selectedNode : $selectedNode->getParent();
-
-                $selectedFileFullPath = $isSelectedNodeFolder ? null : $this->dataFolder.$selectedNode->getPath();
-                $dicomParentFullPath = $this->dataFolder.$shareNode->getPath();
-
-                // Get all DICOM files in the folder and sub folders
-                $parentPathToRemove = $shareNode->getPath();
-                list($dicomFilePaths, $dicomFileNodes) = $this->getAllDICOMFilesInFolder($parentPathToRemove, $folderToScan, true);
+                $folder = $selectedNode instanceof Folder ? $selectedNode : $selectedNode->getParent();
+                $selectedPath = $selectedNode instanceof Folder ? null : $selectedNode->getPath();
+                $files = $this->getAllDICOMFilesInFolder($folder, true);
             } else {
-                $selectedFileFullPath = null;
-                $dicomParentFullPath = $this->dataFolder;
-                $singlePublicFileDownload = true;
-
-                // Get only shared DICOM file
-                array_push($dicomFilePaths, $shareNode->getPath());
-                array_push($dicomFileNodes, $shareNode);
+                $files = [$shareNode];
             }
 
             // Use WebDAV public endpoint for file downloads (public.php is a direct entry point, not routed via index.php)
             $downloadUrlPrefix = $this->urlGenerator->getWebroot().'/public.php/dav/files/'.$shareToken;
-            $dicomJson = $this->generateDICOMJson($dicomFilePaths, $dicomFileNodes, $selectedFileFullPath, $dicomParentFullPath, null, $downloadUrlPrefix, false, $singlePublicFileDownload);
+            $dicomJson = $this->generateDICOMJson($files, $selectedPath, $downloadUrlPrefix, $urlRoot);
 
             // Hide capture tool in viewer when download is hidden in public share link
             $dicomJson['hideCapture'] = $share->getHideDownload();
