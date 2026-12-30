@@ -4,7 +4,7 @@ OC.L10N.register(
     "DICOM Viewer" : "DICOM-visare",
     "Digital Imaging for Medicine" : "Digital medicinsk bildbehandling",
     "DICOM Viewer allows to display and manipulate DICOM images with a streamlined sidebar and viewer.\n\nIt renders DICOM data sets in 2D, 3D, and reconstructed representations; allows for the manipulation, annotation,\nand serialization of observations; supports internationalization, hotkeys, and many more features.\n\nSee [README](https://github.com/ayselafsar/dicomviewer) for a list of full features and future roadmap." : "Med DICOM Viewer kan du visa och bearbeta DICOM-bilder med hjälp av ett smidigt sidofält och en bildvisare.\n\nAppen visar DICOM-data i 2D, 3D och rekonstruerade vyer. Du kan bearbeta, annotera\noch serialisera observationer. Den har stöd för flera språk, kortkommandon och många fler funktioner.\n\nSe [README](https://github.com/ayselafsar/dicomviewer) för en fullständig funktionslista och en plan för den fortsatta utvecklingen.",
-    "Unable to load the DICOM attributes" : "Det gick inte att ladda DICOM-attributen",
+    "Unable to load the DICOM attributes" : "Det gick inte att läsa in DICOM-attributen",
     "DICOM Attributes" : "DICOM-attribut",
     "Search for attributes…" : "Sök efter attribut…",
     "Attribute" : "Attribut",
