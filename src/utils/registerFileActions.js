@@ -19,14 +19,16 @@ function openWithDICOMViewer(node, singleFile) {
     if (isPublic) {
         const shareToken = getPublicShareToken();
         dicomUrl = window.location.protocol + '//' + window.location.host + generateUrl(`/apps/dicomviewer/publicdicomjson?file=${shareToken}|${node.path}`);
-    } else if (singleFile) {
-        dicomUrl = window.location.protocol + '//' + window.location.host + generateUrl(`/apps/dicomviewer/dicomjson?file=${node.owner}|${node.fileid}`);
     } else {
-        dicomUrl = window.location.protocol + '//' + window.location.host + generateUrl(`/apps/dicomviewer/dicomjson?file=${node.owner}|${node.fileid}|1`);
+        const query = new URLSearchParams({
+            file: `${node.owner}|${node.id ?? node.fileid}${singleFile ? '' : '|1'}`,
+            path: node.path,
+        });
+        dicomUrl = window.location.origin + generateUrl('/apps/dicomviewer/dicomjson') + '?' + query;
     }
 
-    // Open viewer in a new tab
-    const viewerUrl = generateUrl(`/apps/dicomviewer/ncviewer/viewer/dicomjson?url=${dicomUrl}`);
+    // The metadata URL carries its own query string.
+    const viewerUrl = generateUrl('/apps/dicomviewer/ncviewer/viewer/dicomjson') + '?url=' + encodeURIComponent(dicomUrl);
     const tab = window.open('about:blank');
     if (!tab) {
         return;
